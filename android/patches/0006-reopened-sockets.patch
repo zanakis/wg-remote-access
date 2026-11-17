@@ -1,0 +1,189 @@
+--- a/tunnel/tools/libwg-go/api-android.go
++++ b/tunnel/tools/libwg-go/api-android.go
+@@ -14,6 +14,8 @@
+ // #include <netinet/in.h>
+ // #include <stdio.h>
+ //
++// extern int wg_protect(int fd);
++//
+ // // Writes "name address netmask" for every IPv4 address of an interface that is up and is neither
+ // // loopback nor point-to-point. Go's own net.Interfaces is refused by the system on Android 11 and later.
+ // static int wg_local_nets(char *out, int cap)
+@@ -87,6 +89,8 @@
+ 	direct *p2p.Device
+ 	// The interface of the network the second socket is tied to; empty while it is tied to none.
+ 	lanIf *atomic.Value
++	// The handle of that network, for a second socket opened again after a read error; 0 for none.
++	lanNet *atomic.Int64
+ }
+ 
+ var tunnelHandles map[int32]TunnelHandle
+@@ -152,6 +156,37 @@
+ 	return ua.AddrPort().Addr().Unmap()
+ }
+ 
++// openSocket opens a UDP socket that this app's own VPN does not capture and, given a network handle, ties it
++// to that network. GoBackend exempts the sockets that exist once the tunnel is up, but one that replaces a
++// socket that failed to read is opened later. A socket that cannot be tied is not returned: what the second
++// socket carries must never leave over the default network instead.
++func openSocket(port uint16, network int64, logger *device.Logger) (net.PacketConn, error) {
++	c, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(port)})
++	if err != nil {
++		return nil, err
++	}
++	raw, err := c.SyscallConn()
++	tied := true
++	if err == nil {
++		err = raw.Control(func(fd uintptr) {
++			if C.wg_protect(C.int(fd)) != 0 {
++				logger.Errorf("Socket on port %d not exempted from the VPN", port)
++			}
++			if network != 0 {
++				tied = C.android_setsocknetwork(C.net_handle_t(network), C.int(fd)) == 0
++			}
++		})
++	}
++	if err == nil && !tied {
++		err = fmt.Errorf("socket on port %d not tied to its network", port)
++	}
++	if err != nil {
++		c.Close()
++		return nil, err
++	}
++	return c, nil
++}
++
+ func init() {
+ 	tunnelHandles = make(map[int32]TunnelHandle)
+ 	signals := make(chan os.Signal)
+@@ -192,12 +227,13 @@
+ 	// A tunnel whose peer has an IPv4 endpoint and one IPv4 address routed to it gets the transport that
+ 	// looks for a direct path to that peer; any other tunnel runs exactly as upstream's.
+ 	var direct *p2p.Device
+-	lanIf := new(atomic.Value)
++	lanIf, lanNet := new(atomic.Value), new(atomic.Int64)
+ 	if cfg, ok := p2p.FromUAPI(settings); ok {
+ 		cfg.Logf = logger.Verbosef
+ 		relay := cfg.Relay
+ 		cfg.Nets = func() []p2p.Net { return localNets(lanIf, relay) }
+-		cfg.OpenLAN = func() (net.PacketConn, error) { return net.ListenUDP("udp4", &net.UDPAddr{}) }
++		cfg.Open = func(port uint16) (net.PacketConn, error) { return openSocket(port, 0, logger) }
++		cfg.OpenLAN = func(port uint16) (net.PacketConn, error) { return openSocket(port, lanNet.Load(), logger) }
+ 		direct = p2p.NewDevice(cfg)
+ 		bind, tun = direct.Bind(), direct.WrapTUN(tun)
+ 	}
+@@ -257,7 +293,7 @@
+ 		device.Close()
+ 		return -1
+ 	}
+-	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi, direct: direct, lanIf: lanIf}
++	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi, direct: direct, lanIf: lanIf, lanNet: lanNet}
+ 	return i
+ }
+ 
+@@ -346,6 +382,8 @@
+ 		return -1
+ 	}
+ 	name, ret := "", int32(0)
++	// Set before the socket is tied, so that a socket opened again meanwhile is tied to the same network.
++	handle.lanNet.Store(network)
+ 	if network != 0 {
+ 		tied := false
+ 		// Inside the call that keeps the socket open, so the descriptor cannot have become another's.
+@@ -355,6 +393,7 @@
+ 		if err == nil && tied {
+ 			name = strings.Clone(ifname)
+ 		} else {
++			handle.lanNet.Store(0)
+ 			ret = -1
+ 		}
+ 	}
+--- a/tunnel/tools/libwg-go/jni.c
++++ b/tunnel/tools/libwg-go/jni.c
+@@ -17,6 +17,59 @@
+ extern char *wgGetConfig(int handle);
+ extern char *wgVersion();
+ 
++static JavaVM *java_vm;
++static jclass go_backend;
++static jmethodID protect_socket;
++
++/* Native threads find only system classes, so GoBackend is looked up here, on the thread that loads the library. */
++JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
++{
++	JNIEnv *env;
++	jclass c;
++
++	java_vm = vm;
++	if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK)
++		return JNI_VERSION_1_6;
++	c = (*env)->FindClass(env, "com/wireguard/android/backend/GoBackend");
++	if (c) {
++		protect_socket = (*env)->GetStaticMethodID(env, c, "protectSocket", "(I)Z");
++		if (protect_socket)
++			go_backend = (*env)->NewGlobalRef(env, c);
++		(*env)->DeleteLocalRef(env, c);
++	}
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++	return JNI_VERSION_1_6;
++}
++
++int wg_protect(int fd)
++{
++	JNIEnv *env;
++	int attached = 0, ret;
++
++	if (!go_backend)
++		return -1;
++	switch ((*java_vm)->GetEnv(java_vm, (void **)&env, JNI_VERSION_1_6)) {
++	case JNI_OK:
++		break;
++	case JNI_EDETACHED:
++		if ((*java_vm)->AttachCurrentThread(java_vm, &env, NULL) != JNI_OK)
++			return -1;
++		attached = 1;
++		break;
++	default:
++		return -1;
++	}
++	ret = (*env)->CallStaticBooleanMethod(env, go_backend, protect_socket, (jint)fd) ? 0 : -1;
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		ret = -1;
++	}
++	if (attached)
++		(*java_vm)->DetachCurrentThread(java_vm);
++	return ret;
++}
++
+ JNIEXPORT jint JNICALL Java_com_wireguard_android_backend_GoBackend_wgTurnOn(JNIEnv *env, jclass c, jstring ifname, jint tun_fd, jstring settings)
+ {
+ 	const char *ifname_str = (*env)->GetStringUTFChars(env, ifname, 0);
+--- a/tunnel/src/main/java/com/wireguard/android/backend/GoBackend.java
++++ b/tunnel/src/main/java/com/wireguard/android/backend/GoBackend.java
+@@ -39,6 +39,7 @@
+ import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.TimeoutException;
+ 
++import androidx.annotation.Keep;
+ import androidx.annotation.Nullable;
+ import androidx.collection.ArraySet;
+ 
+@@ -95,6 +96,16 @@
+     private static native String wgVersion();
+ 
+     /**
++     * Exempts from the VPN a socket that the Go backend opened after the tunnel came up, to replace one that
++     * failed. Called from native code, on a thread of its own.
++     */
++    @Keep
++    private static boolean protectSocket(final int fd) {
++        final VpnService service = vpnService.getNow(null);
++        return service != null && service.protect(fd);
++    }
++
++    /**
+      * Method to get the names of running tunnels.
+      *
+      * @return A set of string values denoting names of running tunnels.

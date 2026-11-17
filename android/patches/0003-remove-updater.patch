@@ -1,0 +1,98 @@
+--- a/ui/src/main/AndroidManifest.xml
++++ b/ui/src/main/AndroidManifest.xml
+@@ -9,7 +9,6 @@
+     <uses-permission android:name="android.permission.CAMERA" />
+     <uses-permission android:name="android.permission.INTERNET" />
+     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <uses-permission
+         android:name="android.permission.SYSTEM_ALERT_WINDOW"
+         android:minSdkVersion="34" />
+@@ -118,14 +117,6 @@
+         </receiver>
+ 
+         <receiver
+-            android:name=".updater.Updater$AppUpdatedReceiver"
+-            android:exported="true">
+-            <intent-filter>
+-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+-            </intent-filter>
+-        </receiver>
+-
+-        <receiver
+             android:name=".model.TunnelManager$IntentReceiver"
+             android:exported="true"
+             android:permission="${applicationId}.permission.CONTROL_TUNNELS">
+--- a/ui/src/main/java/com/wireguard/android/Application.kt
++++ b/ui/src/main/java/com/wireguard/android/Application.kt
+@@ -22,7 +22,6 @@
+ import com.wireguard.android.backend.WgQuickBackend
+ import com.wireguard.android.configStore.FileConfigStore
+ import com.wireguard.android.model.TunnelManager
+-import com.wireguard.android.updater.Updater
+ import com.wireguard.android.util.RootShell
+ import com.wireguard.android.util.ToolsInstaller
+ import com.wireguard.android.util.UserKnobs
+@@ -116,7 +115,6 @@
+                 Log.e(TAG, Log.getStackTraceString(e))
+             }
+         }
+-        Updater.monitorForUpdates()
+ 
+         if (BuildConfig.DEBUG) {
+             StrictMode.setVmPolicy(VmPolicy.Builder().detectAll().penaltyLog().build())
+--- a/ui/src/main/java/com/wireguard/android/fragment/TunnelListFragment.kt
++++ b/ui/src/main/java/com/wireguard/android/fragment/TunnelListFragment.kt
+@@ -33,7 +33,6 @@
+ import com.wireguard.android.databinding.TunnelListFragmentBinding
+ import com.wireguard.android.databinding.TunnelListItemBinding
+ import com.wireguard.android.model.ObservableTunnel
+-import com.wireguard.android.updater.SnackbarUpdateShower
+ import com.wireguard.android.util.ErrorMessages
+ import com.wireguard.android.util.QrCodeFromFileScanner
+ import com.wireguard.android.util.TunnelImporter
+@@ -80,8 +79,6 @@
+             activity.lifecycleScope.launch { TunnelImporter.importTunnel(parentFragmentManager, qrCode) { showSnackbar(it) } }
+         }
+     }
+-
+-    private val snackbarUpdateShower = SnackbarUpdateShower(this)
+ 
+     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+         super.onViewCreated(view, savedInstanceState)
+@@ -127,7 +124,6 @@
+                 bottomSheet.showNow(childFragmentManager, "BOTTOM_SHEET")
+             }
+             executePendingBindings()
+-            snackbarUpdateShower.attach(mainContainer, createFab)
+         }
+         backPressedCallback = requireActivity().onBackPressedDispatcher.addCallback(this) { actionMode?.finish() }
+         backPressedCallback?.isEnabled = false
+--- a/ui/src/main/java/com/wireguard/android/preference/DonatePreference.kt
++++ b/ui/src/main/java/com/wireguard/android/preference/DonatePreference.kt
+@@ -11,9 +11,7 @@
+ import android.util.AttributeSet
+ import android.widget.Toast
+ import androidx.preference.Preference
+-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+ import com.wireguard.android.R
+-import com.wireguard.android.updater.Updater
+ import com.wireguard.android.util.ErrorMessages
+ import androidx.core.net.toUri
+ 
+@@ -23,15 +21,6 @@
+     override fun getTitle() = context.getString(R.string.donate_title)
+ 
+     override fun onClick() {
+-        /* Google Play Store forbids links to our donation page. */
+-        if (Updater.installerIsGooglePlay(context)) {
+-            MaterialAlertDialogBuilder(context)
+-                .setTitle(R.string.donate_title)
+-                .setMessage(R.string.donate_google_play_disappointment)
+-                .show()
+-            return
+-        }
+-
+         val intent = Intent(Intent.ACTION_VIEW)
+         intent.data = "https://www.wireguard.com/donations/".toUri()
+         try {

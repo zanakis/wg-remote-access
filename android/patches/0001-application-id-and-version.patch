@@ -1,0 +1,34 @@
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,6 +1,6 @@
+-wireguardVersionCode=519
+-wireguardVersionName=1.0.20260315
+-wireguardPackageName=com.wireguard.android
++wireguardVersionCode=51903
++wireguardVersionName=1.0.20260315-ra3
++wireguardPackageName=local.remoteaccess.tunnel
+ 
+ # When configured, Gradle will run in incubating parallel mode.
+ # This option should only be used with decoupled projects. More details, visit
+--- a/ui/build.gradle.kts
++++ b/ui/build.gradle.kts
+@@ -14,7 +14,7 @@
+         dataBinding = true
+         viewBinding = true
+     }
+-    namespace = pkg
++    namespace = "com.wireguard.android"
+     defaultConfig {
+         applicationId = pkg
+         minSdk = 24
+--- a/tunnel/build.gradle.kts
++++ b/tunnel/build.gradle.kts
+@@ -17,7 +17,7 @@
+         sourceCompatibility = JavaVersion.VERSION_17
+         targetCompatibility = JavaVersion.VERSION_17
+     }
+-    namespace = "${pkg}.tunnel"
++    namespace = "com.wireguard.android.tunnel"
+     defaultConfig {
+         minSdk = 24
+     }

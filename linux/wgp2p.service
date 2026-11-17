@@ -1,0 +1,39 @@
+[Unit]
+Description=wgp2p: WireGuard tunnel to the Mac, direct when possible, through the relay otherwise
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/wgp2p -config %d/conf -interface wgp2p0
+LoadCredential=conf:/etc/wgp2p/mac.conf
+DynamicUser=yes
+Restart=always
+RestartSec=5
+
+# Creating the interface and giving it an address and a route is the whole of what needs privilege.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+DeviceAllow=/dev/net/tun rw
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

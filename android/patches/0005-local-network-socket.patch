@@ -1,0 +1,213 @@
+--- a/tunnel/tools/libwg-go/jni.c	2026-11-12 09:48:31
++++ b/tunnel/tools/libwg-go/jni.c	2026-11-12 09:49:27
+@@ -12,6 +12,8 @@
+ extern void wgTurnOff(int handle);
+ extern int wgGetSocketV4(int handle);
+ extern int wgGetSocketV6(int handle);
++extern int wgGetLanSocket(int handle);
++extern int wgSetLanNetwork(int handle, long long network, struct go_string ifname);
+ extern char *wgGetConfig(int handle);
+ extern char *wgVersion();
+ 
+@@ -48,6 +50,23 @@
+ 	return wgGetSocketV6(handle);
+ }
+ 
++JNIEXPORT jint JNICALL Java_com_wireguard_android_backend_GoBackend_wgGetLanSocket(JNIEnv *env, jclass c, jint handle)
++{
++	return wgGetLanSocket(handle);
++}
++
++JNIEXPORT jint JNICALL Java_com_wireguard_android_backend_GoBackend_wgSetLanNetwork(JNIEnv *env, jclass c, jint handle, jlong network, jstring ifname)
++{
++	const char *ifname_str = (*env)->GetStringUTFChars(env, ifname, 0);
++	size_t ifname_len = (*env)->GetStringUTFLength(env, ifname);
++	int ret = wgSetLanNetwork(handle, network, (struct go_string){
++		.str = ifname_str,
++		.n = ifname_len
++	});
++	(*env)->ReleaseStringUTFChars(env, ifname, ifname_str);
++	return ret;
++}
++
+ JNIEXPORT jstring JNICALL Java_com_wireguard_android_backend_GoBackend_wgGetConfig(JNIEnv *env, jclass c, jint handle)
+ {
+ 	jstring ret;
+--- a/tunnel/src/main/java/com/wireguard/android/backend/GoBackend.java	2026-11-12 09:48:31
++++ b/tunnel/src/main/java/com/wireguard/android/backend/GoBackend.java	2026-11-12 10:18:15
+@@ -7,6 +7,11 @@
+ 
+ import android.content.Context;
+ import android.content.Intent;
++import android.net.ConnectivityManager;
++import android.net.LinkProperties;
++import android.net.Network;
++import android.net.NetworkCapabilities;
++import android.net.NetworkRequest;
+ import android.os.Build;
+ import android.os.ParcelFileDescriptor;
+ import android.system.OsConstants;
+@@ -25,6 +30,9 @@
+ 
+ import java.net.InetAddress;
+ import java.util.Collections;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.Map;
+ import java.util.Set;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.ExecutionException;
+@@ -48,6 +56,7 @@
+     @Nullable private Config currentConfig;
+     @Nullable private Tunnel currentTunnel;
+     private int currentTunnelHandle = -1;
++    @Nullable private volatile ConnectivityManager.NetworkCallback localNetworkCallback;
+ 
+     /**
+      * Public constructor for GoBackend.
+@@ -71,9 +80,13 @@
+ 
+     @Nullable private static native String wgGetConfig(int handle);
+ 
++    private static native int wgGetLanSocket(int handle);
++
+     private static native int wgGetSocketV4(int handle);
+ 
+     private static native int wgGetSocketV6(int handle);
++
++    private static native int wgSetLanNetwork(int handle, long network, String ifName);
+ 
+     private static native void wgTurnOff(int handle);
+ 
+@@ -348,11 +361,13 @@
+ 
+             service.protect(wgGetSocketV4(currentTunnelHandle));
+             service.protect(wgGetSocketV6(currentTunnelHandle));
++            watchLocalNetwork(service, currentTunnelHandle);
+         } else {
+             if (currentTunnelHandle == -1) {
+                 Log.w(TAG, "Tunnel already down");
+                 return;
+             }
++            unwatchLocalNetwork();
+             int handleToClose = currentTunnelHandle;
+             currentTunnel = null;
+             currentTunnelHandle = -1;
+@@ -364,8 +379,98 @@
+         }
+ 
+         tunnel.onStateChange(state);
++    }
++
++    /**
++     * Ties the tunnel's second socket to the Wi-Fi or Ethernet network the device is on. Android sends an
++     * app's traffic over its default network, which is mobile data while the Wi-Fi has no internet access;
++     * a peer on that Wi-Fi is then only reachable through a socket tied to it. A tunnel without the
++     * direct-path transport has no such socket, and nothing is watched. Any failure here leaves the tunnel
++     * as it would be without this method.
++     */
++    private void watchLocalNetwork(final VpnService service, final int handle) {
++        final int fd = wgGetLanSocket(handle);
++        if (fd < 0)
++            return;
++        service.protect(fd);
++        final ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
++        if (cm == null)
++            return;
++        final NetworkRequest request = new NetworkRequest.Builder()
++                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
++                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++                .build();
++        final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
++            private final Map<Network, String> interfaces = new HashMap<>();
++            @Nullable private Network bound;
++
++            // A callback that was already on its way when the tunnel was switched off must not reach the
++            // next tunnel, which may have been given the same handle.
++            private boolean stale() {
++                return localNetworkCallback != this;
++            }
++
++            private void tie(final Network network, final String name) {
++                bound = network;
++                if (wgSetLanNetwork(handle, network.getNetworkHandle(), name) != 0)
++                    Log.w(TAG, "Second socket not tied to " + name);
++            }
++
++            @Override
++            public synchronized void onAvailable(final Network network) {
++                final LinkProperties properties = cm.getLinkProperties(network);
++                if (properties != null)
++                    onLinkPropertiesChanged(network, properties);
++            }
++
++            @Override
++            public synchronized void onLinkPropertiesChanged(final Network network, final LinkProperties properties) {
++                final String name = properties.getInterfaceName();
++                if (name == null || stale())
++                    return;
++                interfaces.put(network, name);
++                if (bound == null || network.equals(bound))
++                    tie(network, name);
++            }
++
++            @Override
++            public synchronized void onLost(final Network network) {
++                interfaces.remove(network);
++                if (stale() || !network.equals(bound))
++                    return;
++                bound = null;
++                final Iterator<Map.Entry<Network, String>> rest = interfaces.entrySet().iterator();
++                if (rest.hasNext()) {
++                    final Map.Entry<Network, String> other = rest.next();
++                    tie(other.getKey(), other.getValue());
++                } else {
++                    wgSetLanNetwork(handle, 0, "");
++                }
++            }
++        };
++        localNetworkCallback = callback;
++        try {
++            cm.registerNetworkCallback(request, callback);
++        } catch (final RuntimeException e) {
++            localNetworkCallback = null;
++            Log.w(TAG, "Local network not watched", e);
++        }
+     }
+ 
++    private void unwatchLocalNetwork() {
++        final ConnectivityManager.NetworkCallback callback = localNetworkCallback;
++        localNetworkCallback = null;
++        if (callback == null)
++            return;
++        final ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
++        if (cm == null)
++            return;
++        try {
++            cm.unregisterNetworkCallback(callback);
++        } catch (final RuntimeException ignored) { }
++    }
++
+     /**
+      * Callback for {@link GoBackend} that is invoked when {@link VpnService} is started by the
+      * system's Always-On VPN mode.
+@@ -395,6 +500,7 @@
+             if (owner != null) {
+                 final Tunnel tunnel = owner.currentTunnel;
+                 if (tunnel != null) {
++                    owner.unwatchLocalNetwork();
+                     if (owner.currentTunnelHandle != -1)
+                         wgTurnOff(owner.currentTunnelHandle);
+                     owner.currentTunnel = null;
+--- a/tunnel/src/main/AndroidManifest.xml	2026-11-12 09:48:31
++++ b/tunnel/src/main/AndroidManifest.xml	2026-11-12 09:49:27
+@@ -5,6 +5,8 @@
+ 
+ <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ 
++    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++
+     <application>
+         <service
+             android:name="com.wireguard.android.backend.GoBackend$VpnService"

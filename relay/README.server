@@ -1,0 +1,46 @@
+wgrelay
+=======
+
+What it is: a relay that lets a person's phone and laptops reach their own Mac when the Mac is behind NAT.
+The Mac dials out to this machine over WireGuard (UDP @OUTER_PORT@). The devices send their own WireGuard
+traffic to UDP @CLIENT_PORT@, and this program passes those datagrams to the Mac unread. It holds no key
+that can decrypt them. Traffic is a few kilobytes per minute when idle and chat-sized when in use. The
+devices and the Mac also try to reach each other directly; when they manage, this machine carries only
+their keepalives. It takes no part in that beyond telling the Mac, through the Mac's own tunnel, which
+public address a device's packets arrive from.
+
+It is one unprivileged process. It does not use the kernel's WireGuard, adds no network interface, routes
+nothing through this host and touches no other service, file or port. systemd confines it: a throwaway user
+(DynamicUser), no capabilities, read-only filesystem, 96 MB and 20% of one CPU at most, and a packet filter
+(IPAddressDeny) that stops it from talking to loopback, the virtual network, Docker networks and Azure's
+platform addresses.
+
+Everything that was added to this machine:
+
+  /opt/wgrelay/wgrelay                  the program (static Go binary, built elsewhere and copied here)
+  /opt/wgrelay/wgrelay.prev             the program it replaced at the last update, kept to roll back to
+  /etc/wgrelay/key                      its WireGuard private key, generated here, root-only
+  /etc/wgrelay/README                   this file
+  /etc/systemd/system/wgrelay.service   the unit (enabled)
+  ufw rule                              allow proto udp to 0.0.0.0/0 port @OUTER_PORT@,@CLIENT_PORT@
+
+and in Azure, on network security group @NSG@: inbound rule @RULE@ (UDP @OUTER_PORT@ and @CLIENT_PORT@).
+
+No package was installed and no existing file was edited.
+
+Check on it:
+
+  systemctl status wgrelay
+  sudo systemctl kill -s USR1 wgrelay && journalctl -u wgrelay -n 3     counts and ages only, no addresses
+
+It logs a line when it starts and nothing per connection.
+
+Remove it completely:
+
+  sudo systemctl disable --now wgrelay
+  sudo rm -rf /etc/systemd/system/wgrelay.service /opt/wgrelay /etc/wgrelay
+  sudo systemctl daemon-reload
+  sudo ufw delete allow proto udp to 0.0.0.0/0 port @OUTER_PORT@,@CLIENT_PORT@
+  az network nsg rule delete -g @GROUP@ --nsg-name @NSG@ -n @RULE@
+
+If it is in the way, stopping it is safe at any time; nothing else depends on it.

@@ -1,0 +1,270 @@
+--- a/tunnel/tools/libwg-go/api-android.go	2026-11-12 09:48:31
++++ b/tunnel/tools/libwg-go/api-android.go	2026-11-12 10:18:15
+@@ -5,22 +5,58 @@
+ 
+ package main
+ 
+-// #cgo LDFLAGS: -llog
++// #cgo LDFLAGS: -llog -landroid
+ // #include <android/log.h>
++// #include <android/multinetwork.h>
++// #include <arpa/inet.h>
++// #include <ifaddrs.h>
++// #include <net/if.h>
++// #include <netinet/in.h>
++// #include <stdio.h>
++//
++// // Writes "name address netmask" for every IPv4 address of an interface that is up and is neither
++// // loopback nor point-to-point. Go's own net.Interfaces is refused by the system on Android 11 and later.
++// static int wg_local_nets(char *out, int cap)
++// {
++// 	struct ifaddrs *list, *i;
++// 	int n = 0;
++// 	if (getifaddrs(&list))
++// 		return -1;
++// 	for (i = list; i; i = i->ifa_next) {
++// 		if (!i->ifa_addr || !i->ifa_netmask || i->ifa_addr->sa_family != AF_INET)
++// 			continue;
++// 		if (!(i->ifa_flags & IFF_UP) || (i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
++// 			continue;
++// 		int len = snprintf(out + n, cap - n, "%s %u %u\n", i->ifa_name,
++// 			(unsigned)ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr),
++// 			(unsigned)ntohl(((struct sockaddr_in *)i->ifa_netmask)->sin_addr.s_addr));
++// 		if (len < 0 || len >= cap - n)
++// 			break;
++// 		n += len;
++// 	}
++// 	freeifaddrs(list);
++// 	return n;
++// }
+ import "C"
+ 
+ import (
++	"encoding/binary"
+ 	"fmt"
+ 	"math"
++	"math/bits"
+ 	"net"
++	"net/netip"
+ 	"os"
+ 	"os/signal"
+ 	"runtime"
+ 	"runtime/debug"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 	"unsafe"
+ 
+ 	"golang.org/x/sys/unix"
++	"golang.zx2c4.com/wireguard/android/p2p"
+ 	"golang.zx2c4.com/wireguard/conn"
+ 	"golang.zx2c4.com/wireguard/device"
+ 	"golang.zx2c4.com/wireguard/ipc"
+@@ -48,9 +84,73 @@
+ type TunnelHandle struct {
+ 	device *device.Device
+ 	uapi   net.Listener
++	direct *p2p.Device
++	// The interface of the network the second socket is tied to; empty while it is tied to none.
++	lanIf *atomic.Value
+ }
+ 
+ var tunnelHandles map[int32]TunnelHandle
++
++// The network callback calls in from a thread of its own.
++var tunnelHandlesMu sync.Mutex
++
++// Mobile data, address translation and VPN interfaces: not networks on which a peer could be a neighbour.
++var notLocal = []string{"rmnet", "ccmni", "pdp", "wwan", "seth", "v4-", "clat", "dummy", "tun", "ppp", "ipsec", "epdg"}
++
++func localNets(lanIf *atomic.Value, relay netip.AddrPort) []p2p.Net {
++	buf := make([]byte, 4096)
++	n := C.wg_local_nets((*C.char)(unsafe.Pointer(&buf[0])), C.int(len(buf)))
++	if n <= 0 {
++		return nil
++	}
++	bound, _ := lanIf.Load().(string)
++	// The address the relay is reached from is that of the default network.
++	byDefault := sourceTowards(relay)
++	var out []p2p.Net
++next:
++	for _, line := range strings.Split(string(buf[:n]), "\n") {
++		var name string
++		var addr, mask uint32
++		if c, _ := fmt.Sscanf(line, "%s %d %d", &name, &addr, &mask); c != 3 {
++			continue
++		}
++		for _, prefix := range notLocal {
++			if strings.HasPrefix(name, prefix) {
++				continue next
++			}
++		}
++		var a, neighbour [4]byte
++		binary.BigEndian.PutUint32(a[:], addr)
++		binary.BigEndian.PutUint32(neighbour[:], addr^1)
++		split := bound != "" && name == bound
++		// An interface the second socket is not tied to counts only if it is not the default network and
++		// the system would all the same send to it from its own address there: a hotspot this phone
++		// provides. The default network is left out unless it is the one the socket is tied to, whatever
++		// its interface is called, so nothing is ever broadcast towards a carrier; and so is a Wi-Fi
++		// without internet that nothing is tied to, because what is sent to its addresses would leave over
++		// mobile data.
++		own := netip.AddrFrom4(a)
++		if !split && (own == byDefault || sourceTowards(netip.AddrPortFrom(netip.AddrFrom4(neighbour), p2p.LookupPort)) != own) {
++			continue
++		}
++		out = append(out, p2p.Net{Prefix: netip.PrefixFrom(netip.AddrFrom4(a), bits.OnesCount32(mask)), Split: split})
++	}
++	return out
++}
++
++// sourceTowards asks the routing table which address a datagram to dst would leave from; nothing is sent.
++func sourceTowards(dst netip.AddrPort) netip.Addr {
++	c, err := net.Dial("udp4", dst.String())
++	if err != nil {
++		return netip.Addr{}
++	}
++	defer c.Close()
++	ua, ok := c.LocalAddr().(*net.UDPAddr)
++	if !ok {
++		return netip.Addr{}
++	}
++	return ua.AddrPort().Addr().Unmap()
++}
+ 
+ func init() {
+ 	tunnelHandles = make(map[int32]TunnelHandle)
+@@ -88,7 +188,20 @@
+ 	}
+ 
+ 	logger.Verbosef("Attaching to interface %v", name)
+-	device := device.NewDevice(tun, conn.NewStdNetBind(), logger)
++	bind := conn.NewStdNetBind()
++	// A tunnel whose peer has an IPv4 endpoint and one IPv4 address routed to it gets the transport that
++	// looks for a direct path to that peer; any other tunnel runs exactly as upstream's.
++	var direct *p2p.Device
++	lanIf := new(atomic.Value)
++	if cfg, ok := p2p.FromUAPI(settings); ok {
++		cfg.Logf = logger.Verbosef
++		relay := cfg.Relay
++		cfg.Nets = func() []p2p.Net { return localNets(lanIf, relay) }
++		cfg.OpenLAN = func() (net.PacketConn, error) { return net.ListenUDP("udp4", &net.UDPAddr{}) }
++		direct = p2p.NewDevice(cfg)
++		bind, tun = direct.Bind(), direct.WrapTUN(tun)
++	}
++	device := device.NewDevice(tun, bind, logger)
+ 
+ 	err = device.IpcSet(settings)
+ 	if err != nil {
+@@ -130,6 +243,8 @@
+ 	}
+ 	logger.Verbosef("Device started")
+ 
++	tunnelHandlesMu.Lock()
++	defer tunnelHandlesMu.Unlock()
+ 	var i int32
+ 	for i = 0; i < math.MaxInt32; i++ {
+ 		if _, exists := tunnelHandles[i]; !exists {
+@@ -142,17 +257,19 @@
+ 		device.Close()
+ 		return -1
+ 	}
+-	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi}
++	tunnelHandles[i] = TunnelHandle{device: device, uapi: uapi, direct: direct, lanIf: lanIf}
+ 	return i
+ }
+ 
+ //export wgTurnOff
+ func wgTurnOff(tunnelHandle int32) {
++	tunnelHandlesMu.Lock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
++	delete(tunnelHandles, tunnelHandle)
++	tunnelHandlesMu.Unlock()
+ 	if !ok {
+ 		return
+ 	}
+-	delete(tunnelHandles, tunnelHandle)
+ 	if handle.uapi != nil {
+ 		handle.uapi.Close()
+ 	}
+@@ -161,7 +278,9 @@
+ 
+ //export wgGetSocketV4
+ func wgGetSocketV4(tunnelHandle int32) int32 {
++	tunnelHandlesMu.Lock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
++	tunnelHandlesMu.Unlock()
+ 	if !ok {
+ 		return -1
+ 	}
+@@ -178,7 +297,9 @@
+ 
+ //export wgGetSocketV6
+ func wgGetSocketV6(tunnelHandle int32) int32 {
++	tunnelHandlesMu.Lock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
++	tunnelHandlesMu.Unlock()
+ 	if !ok {
+ 		return -1
+ 	}
+@@ -193,9 +314,60 @@
+ 	return int32(fd)
+ }
+ 
++// wgGetLanSocket returns the second socket of a tunnel that has the direct-path transport, for the caller to
++// exempt from the VPN.
++//
++//export wgGetLanSocket
++func wgGetLanSocket(tunnelHandle int32) int32 {
++	tunnelHandlesMu.Lock()
++	handle, ok := tunnelHandles[tunnelHandle]
++	tunnelHandlesMu.Unlock()
++	if !ok || handle.direct == nil {
++		return -1
++	}
++	fd, err := handle.direct.LANSocketFd()
++	if err != nil {
++		return -1
++	}
++	return int32(fd)
++}
++
++// wgSetLanNetwork ties the second socket to a network, given by its handle and the name of its interface,
++// so that what is sent to that network's addresses leaves over it even while the system's default network
++// is another. A handle of 0 says there is no such network any more. If tying fails, nothing is marked for
++// the second socket and everything goes through the first, as without this.
++//
++//export wgSetLanNetwork
++func wgSetLanNetwork(tunnelHandle int32, network int64, ifname string) int32 {
++	tunnelHandlesMu.Lock()
++	defer tunnelHandlesMu.Unlock()
++	handle, ok := tunnelHandles[tunnelHandle]
++	if !ok || handle.direct == nil {
++		return -1
++	}
++	name, ret := "", int32(0)
++	if network != 0 {
++		tied := false
++		// Inside the call that keeps the socket open, so the descriptor cannot have become another's.
++		err := handle.direct.WithLANSocket(func(fd int) {
++			tied = C.android_setsocknetwork(C.net_handle_t(network), C.int(fd)) == 0
++		})
++		if err == nil && tied {
++			name = strings.Clone(ifname)
++		} else {
++			ret = -1
++		}
++	}
++	handle.lanIf.Store(name)
++	handle.direct.NetworkChanged()
++	return ret
++}
++
+ //export wgGetConfig
+ func wgGetConfig(tunnelHandle int32) *C.char {
++	tunnelHandlesMu.Lock()
+ 	handle, ok := tunnelHandles[tunnelHandle]
++	tunnelHandlesMu.Unlock()
+ 	if !ok {
+ 		return nil
+ 	}

@@ -1,0 +1,57 @@
+[Unit]
+Description=wgrelay: UDP relay for a personal WireGuard tunnel (see /etc/wgrelay/README)
+Documentation=file:/etc/wgrelay/README
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/opt/wgrelay/wgrelay -key %d/key -mac-outer @MAC_OUTER@ -mac-inner @MAC_INNER@ -outer-port @OUTER_PORT@ -client-port @CLIENT_PORT@
+LoadCredential=key:/etc/wgrelay/key
+DynamicUser=yes
+Restart=always
+RestartSec=5
+
+# A guest on a machine with other work to do: hard ceilings on what it can take.
+MemoryMax=96M
+MemorySwapMax=0
+Environment=GOMEMLIMIT=64MiB
+CPUQuota=20%
+TasksMax=64
+LimitNOFILE=1024
+
+# Public IPv4 only. It cannot exchange a packet with this host, its virtual network, Docker's networks or
+# Azure's platform addresses, whatever a flaw in it would allow.
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 168.63.129.16 ::/0
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

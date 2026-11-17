@@ -1,0 +1,7 @@
+# Paths relative to the work tree, removed after the patches and overlay are applied.
+ui/src/main/java/com/wireguard/android/updater
+ui/src/main/res/mipmap-hdpi
+ui/src/main/res/mipmap-mdpi
+ui/src/main/res/mipmap-xhdpi
+ui/src/main/res/mipmap-xxhdpi
+ui/src/main/res/mipmap-xxxhdpi
