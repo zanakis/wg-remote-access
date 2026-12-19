@@ -360,8 +360,11 @@ device's key.
 
 ## Licence
 
-The code in this repository, including the patches under `android/`, is licensed under the Apache License,
-Version 2.0; see `LICENSE`.
+Copyright (C) 2026 Olivier Bonde Petersen.
+
+The code in this repository, including the patches under `android/`, is free software: you can redistribute it
+and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version. See `LICENSE`.
 
 Third-party work it builds on keeps its own licence: wireguard-go (MIT) and gVisor (Apache-2.0) are Go module
 dependencies fetched at build time, and the files under `android/` are patches to and resources for the
